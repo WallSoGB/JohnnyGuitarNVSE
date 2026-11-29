@@ -34,6 +34,8 @@
 #include "Bethesda/TimeGlobal.hpp"
 #include "Bethesda/BSFadeNode.hpp"
 #include "Bethesda/WaterShaderProperty.hpp"
+#include "Bethesda/HitData.hpp"
+#include "Bethesda/Projectile.hpp"
 #include "Gamebryo/NiControllerManager.hpp"
 #include "Gamebryo/NiAVObjectPalette.hpp"
 #include "Gamebryo/NiPointLight.hpp"
@@ -2039,6 +2041,116 @@ namespace JIPFixes {
 
 	}
 
+	namespace HitDataRefsFix {
+
+		class HitDataMarker : public NVSE::FormExtraData {
+		public:
+			NVSE_FED_DEFAULTS(HitDataMarker);
+
+			TESObjectREFR* pRefA = nullptr;
+			TESObjectREFR* pRefB = nullptr;
+
+			void ClearPointers(HitData* pData, TESForm* apToClear) {
+				if (pData) [[likely]] {
+					if (pData->pProjectile == apToClear) [[likely]]
+						pData->pProjectile = nullptr;
+
+					if (pData->pSource == apToClear) [[unlikely]]
+						pData->pSource = nullptr;
+
+					if (pData->pTarget == apToClear) [[unlikely]]
+						pData->pTarget = nullptr;
+				}
+			}
+
+			void InvalidateData(TESObjectREFR* apRef, TESForm* apToClear) {
+				if (!apRef->IsActor()) [[unlikely]]
+					return;
+
+				Actor* pActor = static_cast<Actor*>(apRef);
+				BaseProcess* pProcess = pActor->GetCurrentAIProcess();
+				if (pProcess) [[likely]] {
+					ClearPointers(pProcess->GetLastHitData(), apToClear);
+					ClearPointers(pProcess->GetLastAttackHitData(), apToClear);
+				}
+			}
+
+			bool OnRemoval(TESForm* apForm, uint32_t aeReason) override { 
+				if (aeReason == kFormDeletion || aeReason == kTrashedReference) {
+					if (pRefA)
+						InvalidateData(pRefA, apForm);
+
+					if (pRefB)
+						InvalidateData(pRefB, apForm);
+				}
+				return true;
+			};
+		};
+
+		static SPEC_NOINLINE void __fastcall TrackReferences(HitData* apData) {
+			if (apData) [[likely]] {
+				Projectile* pProjectile = apData->pProjectile;
+				Actor* pSource = apData->pSource;
+				Actor* pTarget = apData->pTarget;
+
+				if (pProjectile && !pProjectile->GetRefPersists()) [[likely]] {
+					HitDataMarker* pMarker = HitDataMarker::GetOrCreate(pProjectile);
+					pMarker->pRefA = pSource;
+					pMarker->pRefB = pTarget;
+				}
+				
+				if (pSource && !pSource->GetRefPersists()) [[unlikely]] {
+					HitDataMarker* pSourceMarker = HitDataMarker::GetOrCreate(pSource);
+					pSourceMarker->pRefA = pTarget;
+				}
+				
+				if (pTarget && !pTarget->GetRefPersists()) [[unlikely]] {
+					HitDataMarker* pTargetMarker = HitDataMarker::GetOrCreate(pTarget);
+					pTargetMarker->pRefA = pSource;
+				}
+			}
+		}
+
+		template<uint32_t uiAddress>
+		class SetLastHitDataHook {
+			static inline HookUtils::VirtFuncDetour kDetour;
+
+			void Hook(HitData* apData) {
+				TrackReferences(apData);
+				ThisCall(kDetour, this, apData);
+			}
+
+		public:
+			SetLastHitDataHook() {
+				kDetour.ReplaceVirtualFunc(uiAddress, &SetLastHitDataHook::Hook);
+			}
+		};
+
+		HookUtils::CallDetour kMidHighProcessRevertDetour;
+		struct Hook {
+			void Revert(BGSLoadFormBuffer* apBuffer) {
+				ThisCall(kMidHighProcessRevertDetour, this, apBuffer);
+				MiddleHighProcess* pThis = reinterpret_cast<MiddleHighProcess*>(this);
+				pThis->ClearLastHitData();
+				pThis->ClearLastAttackHitData();
+			}
+		};
+
+		static void InitEarlyHooks() {
+			HookUtils::PatchMemoryNopRange(JIPUtils::GetAddress(0x1000B9A1), JIPUtils::GetAddress(0x1000B9B2));
+		}
+
+		static void InitHooks() {
+			kMidHighProcessRevertDetour.ReplaceCall(0x928100, &Hook::Revert);
+
+			HookUtils::ReplaceCall(0x89D4F5, 0xAA7830);
+			
+			SetLastHitDataHook<0x1087FD8>();
+			SetLastHitDataHook<0x10897C0>();
+		}
+
+	}
+
 #endif
 
 #pragma region GAME + GECK
@@ -2612,6 +2724,7 @@ namespace JIPFixes {
 		ProjectileLightFix::InitHooks();
 		ModelFixes::InitHooks();
 		FormFlagsFix::InitHooks();
+		HitDataRefsFix::InitEarlyHooks();
 #endif
 	}
 
@@ -2639,6 +2752,7 @@ namespace JIPFixes {
 		EDIDLookupFix::InitHooks();
 		OnRagdollEventFix::InitHooks();
 		SetAnimActionProcessCheck::InitHooks();
+		HitDataRefsFix::InitHooks();
 
 		ModelFixes::InitStrings();
 #endif
